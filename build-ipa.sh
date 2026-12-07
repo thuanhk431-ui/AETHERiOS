@@ -5,7 +5,7 @@ echo "==> Generating Xcode project via XcodeGen..."
 xcodegen generate
 
 echo "==> Building Release arm64 iOS application (unsigned, sideload-ready)..."
-rm -rf build Payload AETHER-v7.6.1-iOS.ipa
+rm -rf build Payload AETHER-v7.6.2-iOS.ipa
 xcodebuild \
   -project AETHER.xcodeproj \
   -scheme AETHER \
@@ -31,8 +31,8 @@ echo "==> Packaging sideload-ready IPA (AltStore / SideStore / Sideloadly / ESig
 mkdir -p Payload
 cp -R "$APP_PATH" Payload/AETHER.app
 rm -rf Payload/AETHER.app/_CodeSignature
-zip -qry AETHER-v7.6.1-iOS.ipa Payload
+zip -qry AETHER-v7.6.2-iOS.ipa Payload
 rm -rf Payload
 
-ls -lh AETHER-v7.6.1-iOS.ipa
-echo "==> Done: AETHER-v7.6.1-iOS.ipa"
+ls -lh AETHER-v7.6.2-iOS.ipa
+echo "==> Done: AETHER-v7.6.2-iOS.ipa"

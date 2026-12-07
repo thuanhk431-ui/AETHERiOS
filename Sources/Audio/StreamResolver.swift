@@ -28,6 +28,23 @@ actor StreamResolver {
 
     private var cachedScClientId: String?
     private var cache: [String: ResolvedStream] = [:]
+    private var brokenStreamBaseUrls: Set<String> = []
+
+    static func normalizeStreamKey(_ url: String) -> String {
+        let base = url.split(separator: "?", maxSplits: 1).first.map(String.init) ?? url
+        return base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func markBrokenStreamUrl(_ url: String) {
+        let key = Self.normalizeStreamKey(url)
+        if key.hasPrefix("http") {
+            brokenStreamBaseUrls.insert(key)
+        }
+    }
+
+    private func isBrokenStreamUrl(_ url: String) -> Bool {
+        brokenStreamBaseUrls.contains(Self.normalizeStreamKey(url))
+    }
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -48,21 +65,76 @@ actor StreamResolver {
         return folded.replacingOccurrences(of: "đ", with: "d").replacingOccurrences(of: "Đ", with: "d")
     }
 
+    private static func isCjkKanaHangul(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (v >= 0x4E00 && v <= 0x9FFF) ||
+            (v >= 0x3400 && v <= 0x4DBF) ||
+            (v >= 0x3040 && v <= 0x309F) ||
+            (v >= 0x30A0 && v <= 0x30FF) ||
+            (v >= 0xAC00 && v <= 0xD7AF) ||
+            (v >= 0x1100 && v <= 0x11FF)
+    }
+
     static func cleanTitleCore(_ raw: String) -> String {
-        var s = regexReplace(raw, pattern: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "")
+        var s = regexReplace(raw, pattern: #"\s*[\(\[（【][^\)\]）】]*[\)\]）】]"#, with: "")
         s = regexReplace(s, pattern: #"(?i)\s+-\s+(official|lyric|audio|music|video|mv).*$"#, with: "")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func tokenize(_ input: String) -> Set<String> {
-        let clean = regexReplace(stripDiacritics(input).lowercased(), pattern: #"[^a-z0-9\s]"#, with: " ")
-        let words = clean.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { $0.count >= 2 }
-        return Set(words)
+        let folded = stripDiacritics(input).lowercased()
+        var out = Set<String>()
+        var latinWord = ""
+        var cjkRun: [Character] = []
+
+        func flushLatin() {
+            if latinWord.count >= 2 { out.insert(latinWord) }
+            latinWord.removeAll(keepingCapacity: true)
+        }
+        func flushCjk() {
+            if !cjkRun.isEmpty {
+                for i in 0..<cjkRun.count {
+                    out.insert(String(cjkRun[i]))
+                    if i + 1 < cjkRun.count {
+                        out.insert("\(cjkRun[i])\(cjkRun[i + 1])")
+                    }
+                }
+                cjkRun.removeAll(keepingCapacity: true)
+            }
+        }
+
+        for ch in folded {
+            if let firstScalar = ch.unicodeScalars.first, isCjkKanaHangul(firstScalar) {
+                flushLatin()
+                cjkRun.append(ch)
+            } else if ch.isLetter || ch.isNumber {
+                flushCjk()
+                latinWord.append(ch)
+            } else {
+                flushLatin()
+                flushCjk()
+            }
+        }
+        flushLatin()
+        flushCjk()
+        return out
+    }
+
+    static func isPlaceholderArtist(_ artist: String) -> Bool {
+        let norm = stripDiacritics(artist).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if norm.isEmpty { return true }
+        let placeholders: Set<String> = [
+            "dang cap nhat", "unknown", "unknown artist", "various artists",
+            "nhieu ca si", "nhaccuatui", "youtube", "soundcloud", "soundcloud artist",
+            "audius", "audius artist", "online", "spotify"
+        ]
+        return placeholders.contains(norm)
     }
 
     static func titleMatchesStrict(expected: String, candidate: String) -> Bool {
-        let exp = tokenize(cleanTitleCore(expected))
-        if exp.isEmpty { return true }
+        let core = cleanTitleCore(expected)
+        let exp = tokenize(core.isEmpty ? expected : core)
+        if exp.isEmpty { return false }
         let cand = tokenize(candidate)
         if cand.isEmpty { return false }
         let hits = exp.filter { cand.contains($0) }.count
@@ -70,31 +142,55 @@ actor StreamResolver {
     }
 
     static func artistOverlapScore(expectedArtist: String, candidateArtist: String, candidateTitle: String) -> Int {
+        if isPlaceholderArtist(expectedArtist) { return 0 }
         let exp = tokenize(expectedArtist)
         if exp.isEmpty { return 0 }
+        if isPlaceholderArtist(candidateArtist) && tokenize(candidateTitle).isDisjoint(with: exp) {
+            return -40
+        }
         let cand = tokenize("\(candidateArtist) \(candidateTitle)")
         let hits = exp.filter { cand.contains($0) }.count
+        let ratio = Double(hits) / Double(exp.count)
         if hits == exp.count { return 55 }
-        if hits > 0 { return 30 }
-        return -25
+        if ratio >= 0.50 { return 40 }
+        if hits > 0 { return 25 }
+        return -35
     }
 
     private static let unwantedKeywords = [
-        "karaoke", "instrumental", "nightcore", "slowed", "sped up",
-        "8d audio", "tribute", "lullaby", "piano version", "ringtone", "cover"
+        "karaoke", "instrumental", "nightcore", "slowed", "sped up", "speedup", "speed up",
+        "8d audio", "tribute", "lullaby", "piano version", "ringtone", "cover",
+        "翻唱", "伴奏", "男生版", "女生版", "hardstyle", "vinahouse"
     ]
 
     static func unwantedVariantPenalty(origTitle: String, candTitle: String) -> Int {
         let origLow = origTitle.lowercased()
         let candLow = candTitle.lowercased()
+        let origRequestsSpeed = origLow.contains("变速") || origLow.contains("sped up") ||
+            origLow.contains("speedup") || origLow.contains("speed up")
         var penalty = 0
-        for kw in unwantedKeywords where candLow.contains(kw) && !origLow.contains(kw) {
-            penalty += (kw == "cover") ? 35 : 65
+        for kw in unwantedKeywords {
+            let isSpeedKw = (kw == "sped up" || kw == "speedup" || kw == "speed up")
+            if isSpeedKw && origRequestsSpeed { continue }
+            if candLow.contains(kw) && !origLow.contains(kw) {
+                penalty += (kw == "cover" || kw == "翻唱") ? 45 : 65
+            }
         }
-        if candLow.contains("remix") && !origLow.contains("remix") && !origLow.contains("flip") {
-            penalty += 30
+        if (candLow.contains("remix") || candLow.contains("dj版") || regexMatches(candLow, pattern: #"\bdj\b"#).isEmpty == false) &&
+            !origLow.contains("remix") && !origLow.contains("flip") && !origLow.contains("dj") {
+            penalty += 35
         }
         return penalty
+    }
+
+    private static func requestedVariantBonus(origTitle: String, candTitle: String) -> Int {
+        let origLow = origTitle.lowercased()
+        let candLow = candTitle.lowercased()
+        if (origLow.contains("变速") || origLow.contains("sped up") || origLow.contains("speed up")) &&
+            (candLow.contains("变速") || candLow.contains("sped up") || candLow.contains("speedup") || candLow.contains("speed up")) {
+            return 22
+        }
+        return 0
     }
 
     // MARK: - JioSaavn DES-ECB Decryption via Apple CommonCrypto
@@ -417,14 +513,17 @@ actor StreamResolver {
     }
 
     private func resolveViaNhacCuaTui(track: Track, discoveredArt: String?) async -> ResolvedStream? {
-        let core = Self.cleanTitleCore(track.title)
+        let rawCore = Self.cleanTitleCore(track.title)
+        let core = rawCore.isEmpty ? track.title : rawCore
+        let hasRealArtist = !Self.isPlaceholderArtist(track.artist)
         let queries = Array(NSOrderedSet(array: [
             "\(Self.stripDiacritics(core)) \(Self.stripDiacritics(track.artist))".trimmingCharacters(in: .whitespaces),
             "\(core) \(track.artist)".trimmingCharacters(in: .whitespaces),
             Self.stripDiacritics(core).trimmingCharacters(in: .whitespaces)
         ])).compactMap { $0 as? String }.filter { $0.count >= 2 }
 
-        var chosen: (title: String, artist: String, url: String, art: String?, score: Int)?
+        var allCands: [(title: String, artist: String, url: String, art: String?, score: Int)] = []
+        var seenUrls = Set<String>()
         for qRaw in queries {
             guard let enc = qRaw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
                   let (code, json) = await fetchJSON("https://www.nhaccuatui.com/ajax/search?q=\(enc)"),
@@ -432,41 +531,44 @@ actor StreamResolver {
                   let dataObj = json["data"] as? [String: Any],
                   let songs = dataObj["song"] as? [[String: Any]] else { continue }
 
-            var best: (String, String, String, String?, Int)?
             for s in songs.prefix(8) {
                 guard let sTitle = s["name"] as? String, !sTitle.isEmpty,
                       let sUrl = s["url"] as? String, sUrl.hasPrefix("http"),
+                      !seenUrls.contains(sUrl),
                       Self.titleMatchesStrict(expected: core, candidate: sTitle) else { continue }
+                seenUrls.insert(sUrl)
                 let singers = (s["singer"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: ", ") ?? ""
+                if hasRealArtist && Self.isPlaceholderArtist(singers) { continue }
+                let aScore = Self.artistOverlapScore(expectedArtist: track.artist, candidateArtist: singers, candidateTitle: sTitle)
+                if hasRealArtist && aScore <= 0 { continue }
+
                 let art = (s["avatar"] as? String).flatMap { $0.hasPrefix("http") ? $0 : nil }
-                var score = 100
-                score += Self.artistOverlapScore(expectedArtist: track.artist, candidateArtist: singers, candidateTitle: sTitle)
+                var score = 100 + aScore + Self.requestedVariantBonus(origTitle: track.title, candTitle: sTitle)
                 score -= Self.unwantedVariantPenalty(origTitle: track.title, candTitle: sTitle)
-                if score >= 90 && (best == nil || score > best!.4) {
-                    best = (sTitle, singers, sUrl, art, score)
+                if score >= 100 {
+                    allCands.append((sTitle, singers, sUrl, art, score))
                 }
             }
-            if let b = best {
-                chosen = b
-                break
-            }
+            if allCands.contains(where: { $0.score >= 145 }) { break }
         }
 
-        guard let match = chosen,
-              let (code, html) = await fetchString(match.url), code == 200,
-              let mp3Url = extractNctStream(from: html) else { return nil }
-
-        let kbps = mp3Url.contains("_hq.mp3") ? 320 : 128
-        let dur = track.durationSec
-        return ResolvedStream(
-            url: mp3Url,
-            bitrateKbps: kbps,
-            source: "\(track.provider.label) • Full-Length (MP3 \(kbps)kbps • \(formatTimeSec(dur)))",
-            artworkUrl: discoveredArt ?? match.art,
-            durationSec: dur,
-            isHls: false,
-            headers: ["Referer": "https://www.nhaccuatui.com/", "User-Agent": Self.desktopUA]
-        )
+        for match in allCands.sorted(by: { $0.score > $1.score }) {
+            guard let (code, html) = await fetchString(match.url), code == 200,
+                  let mp3Url = extractNctStream(from: html),
+                  !isBrokenStreamUrl(mp3Url) else { continue }
+            let kbps = mp3Url.contains("_hq.mp3") ? 320 : 128
+            let dur = track.durationSec
+            return ResolvedStream(
+                url: mp3Url,
+                bitrateKbps: kbps,
+                source: "\(track.provider.label) • Full-Length (MP3 \(kbps)kbps • \(formatTimeSec(dur)))",
+                artworkUrl: discoveredArt ?? match.art,
+                durationSec: dur,
+                isHls: false,
+                headers: ["Referer": "https://www.nhaccuatui.com/", "User-Agent": Self.desktopUA]
+            )
+        }
+        return nil
     }
 
     private func resolveViaJioSaavn(track: Track, discoveredArt: String?) async -> ResolvedStream? {
@@ -519,15 +621,21 @@ actor StreamResolver {
 
     private func resolveViaSoundCloudMatch(track: Track, discoveredArt: String?) async -> ResolvedStream? {
         guard let clientId = await discoverSoundCloudClientId() else { return nil }
-        let cleanTitle = Self.cleanTitleCore(track.title)
+        let rawCore = Self.cleanTitleCore(track.title)
+        let cleanTitle = rawCore.isEmpty ? track.title : rawCore
+        let fullTitleClean = Self.regexReplace(track.title, pattern: #"[\(\)\[\]（）【】]"#, with: " ")
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let queries = Array(NSOrderedSet(array: [
             "\(cleanTitle) \(track.artist)".trimmingCharacters(in: .whitespaces),
-            cleanTitle,
-            "\(cleanTitle) \(track.genre)".trimmingCharacters(in: .whitespaces)
+            "\(fullTitleClean) \(track.artist)".trimmingCharacters(in: .whitespaces),
+            fullTitleClean,
+            cleanTitle
         ])).compactMap { $0 as? String }.filter { !$0.isEmpty }
 
         let targetMs = max(120, track.durationSec) * 1000
-        var bestOverall: (durMs: Int, art: String?, tcUrl: String, proto: String, preset: String, score: Int)?
+        var allCandidates: [(durMs: Int, art: String?, tcUrl: String, proto: String, preset: String, score: Int)] = []
+        var seenTc = Set<String>()
 
         for rawQ in queries {
             guard let q = rawQ.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { continue }
@@ -536,7 +644,6 @@ actor StreamResolver {
             if code == 401 || code == 403 { cachedScClientId = nil; return nil }
             guard code == 200, let collection = json["collection"] as? [[String: Any]] else { continue }
 
-            var bestInQuery: (Int, String?, String, String, String, Int)?
             for item in collection {
                 let policy = (item["policy"] as? String) ?? ""
                 let fullDur = (item["full_duration"] as? Int) ?? (item["duration"] as? Int) ?? 0
@@ -545,47 +652,52 @@ actor StreamResolver {
                 if fullDur > 0 && playableDur < fullDur - 5_000 && playableDur <= 35_000 { continue }
                 guard let media = item["media"] as? [String: Any],
                       let transcodings = media["transcodings"] as? [[String: Any]],
-                      let picked = pickBestSoundCloudTranscoding(transcodings) else { continue }
+                      let picked = pickBestSoundCloudTranscoding(transcodings),
+                      !seenTc.contains(picked.url) else { continue }
+                seenTc.insert(picked.url)
 
                 let scTitle = (item["title"] as? String) ?? ""
                 let scUser = ((item["user"] as? [String: Any])?["username"] as? String) ?? ""
+                let titleOk = Self.titleMatchesStrict(expected: cleanTitle, candidate: scTitle)
                 let diffSec = abs(playableDur - targetMs) / 1000
                 var score = 100 - min(diffSec / 3, 80)
                 if playableDur > 480_000 { score -= 40 }
-                if Self.titleMatchesStrict(expected: cleanTitle, candidate: scTitle) { score += 35 }
-                score += max(0, Self.artistOverlapScore(expectedArtist: track.artist, candidateArtist: scUser, candidateTitle: scTitle))
+                score += titleOk ? 40 : -45
+                score += max(-20, Self.artistOverlapScore(expectedArtist: track.artist, candidateArtist: scUser, candidateTitle: scTitle))
+                score += Self.requestedVariantBonus(origTitle: track.title, candTitle: scTitle)
                 score -= Self.unwantedVariantPenalty(origTitle: track.title, candTitle: scTitle)
                 if picked.proto == "progressive" { score += 18 }
                 else if picked.preset.contains("aac_160") { score += 15 }
 
                 let rawArt = (item["artwork_url"] as? String)?.replacingOccurrences(of: "-large", with: "-t500x500")
                 let art = (rawArt?.hasPrefix("http") == true) ? rawArt : nil
-                if bestInQuery == nil || score > bestInQuery!.5 {
-                    bestInQuery = (playableDur, art, picked.url, picked.proto, picked.preset, score)
-                }
+                allCandidates.append((playableDur, art, picked.url, picked.proto, picked.preset, score))
             }
-            if let b = bestInQuery {
-                bestOverall = b
+            if let topNow = allCandidates.max(by: { $0.score < $1.score }), topNow.score >= 155 {
                 break
             }
         }
 
-        guard let top = bestOverall,
-              let (code, tcJson) = await fetchJSON("\(top.tcUrl)?client_id=\(clientId)"),
-              code == 200,
-              let streamUrl = tcJson["url"] as? String, streamUrl.hasPrefix("http") else { return nil }
+        for top in allCandidates.sorted(by: { $0.score > $1.score }) {
+            if top.score < 60 { break }
+            guard let (code, tcJson) = await fetchJSON("\(top.tcUrl)?client_id=\(clientId)"),
+                  code == 200,
+                  let streamUrl = tcJson["url"] as? String, streamUrl.hasPrefix("http"),
+                  !isBrokenStreamUrl(streamUrl) else { continue }
 
-        let durSec = top.durMs / 1000
-        let kbps = top.preset.contains("160") ? 160 : 128
-        let codec = top.preset.contains("aac") ? "AAC" : "MP3"
-        return ResolvedStream(
-            url: streamUrl,
-            bitrateKbps: kbps,
-            source: "\(track.provider.label) • Full-Length (\(codec) \(kbps)kbps • \(formatTimeSec(durSec)))",
-            artworkUrl: discoveredArt ?? top.art,
-            durationSec: durSec,
-            isHls: top.proto == "hls"
-        )
+            let durSec = top.durMs / 1000
+            let kbps = top.preset.contains("160") ? 160 : 128
+            let codec = top.preset.contains("aac") ? "AAC" : "MP3"
+            return ResolvedStream(
+                url: streamUrl,
+                bitrateKbps: kbps,
+                source: "\(track.provider.label) • Full-Length (\(codec) \(kbps)kbps • \(formatTimeSec(durSec)))",
+                artworkUrl: discoveredArt ?? top.art,
+                durationSec: durSec,
+                isHls: top.proto == "hls"
+            )
+        }
+        return nil
     }
 
     func resolveAudiusUrl(_ audUrl: String, idAlloc: @Sendable () -> Int) async -> Track? {

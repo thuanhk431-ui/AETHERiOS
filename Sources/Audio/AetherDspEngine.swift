@@ -28,12 +28,17 @@ final class AetherDspEngine: @unchecked Sendable {
     private static let softKneeStart: Double = 0.88
     private static let softKneeHeadroom: Double = 0.08
     private static let hardCeiling: Double = 0.965
+    private static let dcBlockHz: Double = 10.0
+    private static let corruptDcMeanThreshold: Double = 0.45
+    private static let corruptRailFractionThreshold: Double = 0.55
 
     private let lock = NSLock()
     private var _targetParams = Params()
+    private var _onCorruptedStreamDetected: (@Sendable (String) -> Void)?
 
     // Audio-thread state
     private var sampleRate: Double = 48000.0
+    private var dcBlockR: Double = 0.99869
     private var paramAlpha: Double = 0.06
     private var preampAlpha: Double = 0.0014
     private var rmsAlpha: Double = 0.00006
@@ -41,6 +46,16 @@ final class AetherDspEngine: @unchecked Sendable {
     private var levelReleaseAlpha: Double = 0.000028
     private var limAttackAlpha: Double = 0.08
     private var limReleaseAlpha: Double = 0.00024
+
+    private var dcPrevX = [Double](repeating: 0.0, count: maxChannels)
+    private var dcPrevY = [Double](repeating: 0.0, count: maxChannels)
+
+    private var guardWindowFrames: Int = 24000
+    private var guardFrameCount: Int = 0
+    private var guardRawSum: Double = 0.0
+    private var guardRailCount: Int = 0
+    private var streamMutedForCorruption: Bool = false
+    private var corruptionReported: Bool = false
 
     private var smoothedBandsDb = [Double](repeating: 0.0, count: numBands)
     private var smoothedPreampLinear: Double = 0.78
@@ -74,9 +89,17 @@ final class AetherDspEngine: @unchecked Sendable {
         return p
     }
 
+    func setOnCorruptedStreamDetected(_ callback: (@Sendable (String) -> Void)?) {
+        lock.lock()
+        _onCorruptedStreamDetected = callback
+        lock.unlock()
+    }
+
     func configure(sampleRate: Double) {
         let sr = max(8000.0, min(sampleRate, 192000.0))
         self.sampleRate = sr
+        dcBlockR = min(max(exp(-2.0 * Double.pi * Self.dcBlockHz / sr), 0.95), 0.9998)
+        guardWindowFrames = max(4000, min(Int((sr * 0.50).rounded()), 96000))
         paramAlpha = 1.0 - exp(-Double(Self.controlBlockFrames) / (0.022 * sr))
         preampAlpha = 1.0 - exp(-1.0 / (0.015 * sr))
         rmsAlpha = 1.0 - exp(-1.0 / (0.350 * sr))
@@ -88,6 +111,15 @@ final class AetherDspEngine: @unchecked Sendable {
     }
 
     func resetState() {
+        for i in 0..<dcPrevX.count {
+            dcPrevX[i] = 0.0
+            dcPrevY[i] = 0.0
+        }
+        guardFrameCount = 0
+        guardRawSum = 0.0
+        guardRailCount = 0
+        streamMutedForCorruption = false
+        corruptionReported = false
         for i in 0..<z1.count {
             z1[i] = 0.0
             z2[i] = 0.0
@@ -209,9 +241,19 @@ final class AetherDspEngine: @unchecked Sendable {
 
             var frameSqSum = 0.0
             var framePeak = 0.0
+            var frameRawAvg = 0.0
+            var frameRawPeak = 0.0
             for ch in 0..<chCount {
                 let raw = Double(ptrs[ch][f])
-                var sample = raw.isFinite ? raw * smoothedPreampLinear : 0.0
+                let cleanRaw = raw.isFinite ? raw : 0.0
+                frameRawAvg += cleanRaw
+                let absRaw = abs(cleanRaw)
+                if absRaw > frameRawPeak { frameRawPeak = absRaw }
+                var dcFree = cleanRaw - dcPrevX[ch] + dcBlockR * dcPrevY[ch]
+                if abs(dcFree) < 1e-24 { dcFree = 0.0 }
+                dcPrevX[ch] = cleanRaw
+                dcPrevY[ch] = dcFree
+                var sample = dcFree * smoothedPreampLinear
                 sample = runBiquads(sample: sample, channel: ch)
                 frameBuf[ch] = sample
                 frameSqSum += sample * sample
@@ -219,9 +261,11 @@ final class AetherDspEngine: @unchecked Sendable {
                 if absS > framePeak { framePeak = absS }
             }
 
+            stepCorruptionGuard(frameRawAvg: frameRawAvg, frameRawPeak: frameRawPeak, chCount: chCount)
             let gain = stepDynamics(frameSqSum: frameSqSum, framePeak: framePeak, chCount: chCount, normalize: normalize, limiterThreshold: limiterThreshold)
+            let outputGain = streamMutedForCorruption ? 0.0 : gain
             for ch in 0..<chCount {
-                ptrs[ch][f] = Float(softLimitSample(frameBuf[ch] * gain))
+                ptrs[ch][f] = Float(softLimitSample(frameBuf[ch] * outputGain))
             }
         }
     }
@@ -248,9 +292,19 @@ final class AetherDspEngine: @unchecked Sendable {
             let base = f * channelCount
             var frameSqSum = 0.0
             var framePeak = 0.0
+            var frameRawAvg = 0.0
+            var frameRawPeak = 0.0
             for ch in 0..<chCount {
                 let raw = Double(samples[base + ch])
-                var sample = raw.isFinite ? raw * smoothedPreampLinear : 0.0
+                let cleanRaw = raw.isFinite ? raw : 0.0
+                frameRawAvg += cleanRaw
+                let absRaw = abs(cleanRaw)
+                if absRaw > frameRawPeak { frameRawPeak = absRaw }
+                var dcFree = cleanRaw - dcPrevX[ch] + dcBlockR * dcPrevY[ch]
+                if abs(dcFree) < 1e-24 { dcFree = 0.0 }
+                dcPrevX[ch] = cleanRaw
+                dcPrevY[ch] = dcFree
+                var sample = dcFree * smoothedPreampLinear
                 sample = runBiquads(sample: sample, channel: ch)
                 frameBuf[ch] = sample
                 frameSqSum += sample * sample
@@ -258,9 +312,37 @@ final class AetherDspEngine: @unchecked Sendable {
                 if absS > framePeak { framePeak = absS }
             }
 
+            stepCorruptionGuard(frameRawAvg: frameRawAvg, frameRawPeak: frameRawPeak, chCount: chCount)
             let gain = stepDynamics(frameSqSum: frameSqSum, framePeak: framePeak, chCount: chCount, normalize: normalize, limiterThreshold: limiterThreshold)
+            let outputGain = streamMutedForCorruption ? 0.0 : gain
             for ch in 0..<chCount {
-                samples[base + ch] = Float(softLimitSample(frameBuf[ch] * gain))
+                samples[base + ch] = Float(softLimitSample(frameBuf[ch] * outputGain))
+            }
+        }
+    }
+
+    @inline(__always)
+    private func stepCorruptionGuard(frameRawAvg: Double, frameRawPeak: Double, chCount: Int) {
+        guard !streamMutedForCorruption else { return }
+        guardFrameCount += 1
+        guardRawSum += frameRawAvg / Double(chCount)
+        if frameRawPeak >= 0.95 { guardRailCount += 1 }
+        if guardFrameCount >= guardWindowFrames {
+            let meanDc = abs(guardRawSum / Double(guardFrameCount))
+            let railRatio = Double(guardRailCount) / Double(guardFrameCount)
+            guardFrameCount = 0
+            guardRawSum = 0.0
+            guardRailCount = 0
+            if meanDc > Self.corruptDcMeanThreshold && railRatio > Self.corruptRailFractionThreshold {
+                streamMutedForCorruption = true
+                if !corruptionReported {
+                    corruptionReported = true
+                    lock.lock()
+                    let cb = _onCorruptedStreamDetected
+                    lock.unlock()
+                    let detail = String(format: "DC-rail corrupted stream (mean=%.2f, rail=%d%%)", meanDc, Int((railRatio * 100.0).rounded()))
+                    cb?(detail)
+                }
             }
         }
     }

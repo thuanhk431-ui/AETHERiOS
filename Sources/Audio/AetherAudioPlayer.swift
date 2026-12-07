@@ -32,12 +32,25 @@ final class AetherAudioPlayer {
     var onRemotePrevious: (() -> Void)?
 
     private var currentTrack: Track?
+    private var currentMediaUrl: String?
     private var currentArtworkImage: UIImage?
 
     init() {
         configureAudioSession()
         setupRemoteCommandCenter()
         dspEngine.updateParams(bandsDb: eqBandsDb, eqEnabled: eqEnabled, normalizeVolume: normalizeVolume)
+        dspEngine.setOnCorruptedStreamDetected { [weak self] reason in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let badUrl = self.currentMediaUrl
+                self.cancelCrossfade()
+                self.player?.pause()
+                if let badUrl, !badUrl.isEmpty {
+                    await StreamResolver.shared.markBrokenStreamUrl(badUrl)
+                }
+                self.onPlaybackError?("CORRUPTED_STREAM:\(reason)")
+            }
+        }
     }
 
     private func configureAudioSession() {
@@ -99,6 +112,7 @@ final class AetherAudioPlayer {
         cancelCrossfade()
 
         currentTrack = track
+        currentMediaUrl = url.absoluteString
         isHlsActive = isHls
         dspEngine.updateParams(bandsDb: eqBandsDb, eqEnabled: eqEnabled, normalizeVolume: normalizeVolume)
 

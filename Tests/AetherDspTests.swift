@@ -114,4 +114,78 @@ final class AetherDspTests: XCTestCase {
         )
         XCTAssertFalse(recs.isEmpty)
     }
+
+    func testStage0DcBlockerAndCjkStreamMatching() {
+        let engine = AetherDspEngine()
+        engine.updateParams(bandsDb: [0, 0, 0, 0, 0], eqEnabled: true, normalizeVolume: false)
+        engine.configure(sampleRate: 48000.0)
+
+        let frames = 48000
+        var buf = [Float](repeating: 0, count: frames * 2)
+        for f in 0..<frames {
+            let music = 0.25 * sin(2.0 * .pi * 220.0 * Double(f) / 48000.0)
+            let s = Float(0.30 + music)
+            buf[f * 2] = s
+            buf[f * 2 + 1] = s
+        }
+        buf.withUnsafeMutableBufferPointer { ptr in
+            engine.processInterleavedFloat(ptr.baseAddress!, frameCount: frames, channelCount: 2)
+        }
+        var sum = 0.0
+        var sq = 0.0
+        let start = frames
+        for i in start..<buf.count {
+            let v = Double(buf[i])
+            sum += v
+            sq += v * v
+        }
+        let n = Double(buf.count - start)
+        XCTAssertLessThan(abs(sum / n), 0.005, "DC blocker must strip +0.30 DC offset")
+        XCTAssertGreaterThan(sqrt(sq / n), 0.12, "220 Hz music energy must remain intact")
+
+        // CJK matching must reject placeholder/wrong artists and match real artist 陈雪凝
+        XCTAssertTrue(StreamResolver.tokenize("绿色 (变速版)").contains("绿色"))
+        XCTAssertLessThan(StreamResolver.artistOverlapScore(expectedArtist: "陈雪凝", candidateArtist: "Đang Cập Nhật", candidateTitle: "绿色"), 0)
+        XCTAssertLessThan(StreamResolver.artistOverlapScore(expectedArtist: "陈雪凝", candidateArtist: "杨洪基", candidateTitle: "绿色"), 0)
+        XCTAssertGreaterThanOrEqual(
+            StreamResolver.artistOverlapScore(expectedArtist: "陈雪凝", candidateArtist: "chỉ là up nhạc", candidateTitle: "Màu xanh - 绿色. Trần Tuyết Ngưng - 陈雪凝"),
+            50
+        )
+    }
+
+    func testCorruptedDcRailTriggersAutoGuardAndMutesBuzz() {
+        let engine = AetherDspEngine()
+        engine.updateParams(bandsDb: [0, 0, 0, 0, 0], eqEnabled: true, normalizeVolume: true)
+        engine.configure(sampleRate: 48000.0)
+
+        let lock = NSLock()
+        var detected: String?
+        engine.setOnCorruptedStreamDetected { reason in
+            lock.lock()
+            detected = reason
+            lock.unlock()
+        }
+
+        let frames = 48000
+        var buf = [Float](repeating: 0, count: frames * 2)
+        for f in 0..<frames {
+            let v: Float = (f % 60 == 0) ? 0.72 : 0.995
+            buf[f * 2] = v
+            buf[f * 2 + 1] = v
+        }
+        buf.withUnsafeMutableBufferPointer { ptr in
+            engine.processInterleavedFloat(ptr.baseAddress!, frameCount: frames, channelCount: 2)
+        }
+
+        lock.lock()
+        let got = detected
+        lock.unlock()
+        XCTAssertNotNil(got, "Corrupted DC-railed stream must trigger auto-failover callback")
+
+        var tailMax: Float = 0
+        for i in (28000 * 2)..<buf.count {
+            tailMax = max(tailMax, abs(buf[i]))
+        }
+        XCTAssertEqual(tailMax, 0.0, accuracy: 1e-6, "Corrupted stream must be muted to 0 after detection")
+    }
 }

@@ -54,6 +54,7 @@ final class AetherViewModel: ObservableObject {
     private var sleepTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var lastRetriedTrackId: Int?
+    private var corruptedRetryMap: [Int: Int] = [:]
 
     var offlineDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -134,12 +135,27 @@ final class AetherViewModel: ObservableObject {
         }
         audio.onPlaybackError = { [weak self] msg in
             guard let self else { return }
-            if let cur = self.currentTrack, self.lastRetriedTrackId != cur.id, !self.settings.offlineMode {
-                self.lastRetriedTrackId = cur.id
-                Task {
-                    await StreamResolver.shared.invalidateTrackCache(cur)
-                    self.showToast("Đang làm mới luồng âm thanh...")
-                    self.playTrack(cur, context: self.playContext, initialSeekMs: self.positionMs, bypassCache: true)
+            let isCorrupted = msg.hasPrefix("CORRUPTED_STREAM:")
+            if let cur = self.currentTrack, !self.settings.offlineMode, (isCorrupted || self.lastRetriedTrackId != cur.id) {
+                if isCorrupted {
+                    let tries = self.corruptedRetryMap[cur.id] ?? 0
+                    if tries >= 2 {
+                        self.showToast("Không tìm thấy luồng sạch cho bài này")
+                        return
+                    }
+                    self.corruptedRetryMap[cur.id] = tries + 1
+                    Task {
+                        await StreamResolver.shared.invalidateTrackCache(cur)
+                        self.showToast("Phát hiện luồng rè/lỗi — tự chuyển nguồn sạch...")
+                        self.playTrack(cur, context: self.playContext, initialSeekMs: 0, bypassCache: true)
+                    }
+                } else {
+                    self.lastRetriedTrackId = cur.id
+                    Task {
+                        await StreamResolver.shared.invalidateTrackCache(cur)
+                        self.showToast("Đang làm mới luồng âm thanh...")
+                        self.playTrack(cur, context: self.playContext, initialSeekMs: self.positionMs, bypassCache: true)
+                    }
                 }
             } else {
                 self.showToast("Lỗi phát nhạc: \(msg)")
@@ -196,7 +212,10 @@ final class AetherViewModel: ObservableObject {
             showToast("Chế độ Ngoại tuyến đang bật: hãy tải bài này trước.")
             return
         }
-        if !bypassCache { lastRetriedTrackId = nil }
+        if !bypassCache {
+            lastRetriedTrackId = nil
+            corruptedRetryMap.removeValue(forKey: track.id)
+        }
 
         // Ensure track exists in library list
         if !tracks.contains(where: { $0.id == track.id }) {

@@ -447,7 +447,7 @@ enum MusicMetadataBridge {
             return ""
         }
         var req = URLRequest(url: url)
-        req.setValue("AetherMusic/7.6.1", forHTTPHeaderField: "User-Agent")
+        req.setValue("AetherMusic/7.6.2", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "" }
