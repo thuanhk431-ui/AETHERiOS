@@ -1,0 +1,72 @@
+name: Build AETHER iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run iOS DSP & Engine Unit Tests
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devs in data.get('devices', {}).items():
+              if 'iOS' not in runtime: continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      print(d['udid'])
+                      sys.exit(0)
+          ")
+          echo "Using Simulator UDID: $SIM_ID"
+          xcodebuild test \
+            -project AETHER.xcodeproj \
+            -scheme AETHER \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Build ARM64 iOS Release App (Unsigned / Sideload-Ready)
+        run: |
+          xcodebuild build \
+            -project AETHER.xcodeproj \
+            -scheme AETHER \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package AETHER-v7.6.1-iOS.ipa
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/AETHER.app"
+          test -d "$APP_PATH"
+          file "$APP_PATH/AETHER"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/AETHER.app
+          rm -rf Payload/AETHER.app/_CodeSignature
+          zip -qry AETHER-v7.6.1-iOS.ipa Payload
+          ls -lh AETHER-v7.6.1-iOS.ipa
+
+      - name: Upload AETHER-v7.6.1-iOS.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AETHER-v7.6.1-iOS.ipa
+          path: AETHER-v7.6.1-iOS.ipa
+          retention-days: 30
